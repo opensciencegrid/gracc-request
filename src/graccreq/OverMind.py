@@ -36,22 +36,50 @@ class OverMind:
         Event Loop
         """
         
-        # Start up the pool processes
         self._pool = multiprocessing.Pool(processes=4)
-        self.createConnection()
-        self._chan.basic_consume(queue=self._config["AMQP"]['queue'], on_message_callback=self._receiveMsg)
-        self._conn.call_later(10, self.timerEnd)
-        
-        # The library gives us an event loop built-in, so lets use it!
-        # This program only responds to messages on the rabbitmq, so no
-        # reason to listen to anything else.
+        delay = 1
         try:
-            self._chan.start_consuming()
+            while True:
+                self._conn = None
+                try:
+                    self.createConnection()
+                    self._chan.basic_consume(queue=self._config["AMQP"]['queue'],
+                                             on_message_callback=self._receiveMsg)
+                    self._conn.call_later(10, self.timerEnd)
+                    delay = 1
+                    self._chan.start_consuming()
+                    break
+                except (pika.exceptions.AuthenticationError,
+                        pika.exceptions.ProbableAuthenticationError,
+                        pika.exceptions.ProbableAccessDeniedError,
+                        pika.exceptions.IncompatibleProtocolError,
+                        pika.exceptions.ConnectionClosedByClient):
+                    raise
+                except pika.exceptions.AMQPConnectionError as error:
+                    # A broker shutdown (320) can be temporary. Surface other
+                    # broker rejections instead of retrying bad configuration.
+                    if (isinstance(error, pika.exceptions.ConnectionClosedByBroker)
+                            and error.reply_code != 320):
+                        raise
+                    logging.warning("Lost RabbitMQ connection (%s), retrying in %ss",
+                                    type(error).__name__, delay)
+                finally:
+                    if self._conn is not None and self._conn.is_open:
+                        try:
+                            self._conn.close()
+                        except pika.exceptions.AMQPConnectionError:
+                            logging.warning("RabbitMQ connection lost during close")
+
+                time.sleep(delay)
+                delay = min(2 * delay, 30)
         except KeyboardInterrupt:
-            self._chan.stop_consuming()
-        
+            return
+        finally:
+            self._pool.terminate()
+            self._pool.join()
+
         sys.exit(1)
-        
+
     def timerEnd(self):
         for job in self._running_jobs:
             if job.ready():
